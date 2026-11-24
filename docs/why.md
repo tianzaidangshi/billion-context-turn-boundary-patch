@@ -69,13 +69,16 @@ CONTEXT_WINDOW_EXCEEDED
 
 ## 4. 插件原判定长什么样
 
-billion-context `0.1.216` 的打包产物里，与本次修改相关的只有两处：
+billion-context `0.1.216` 的打包产物里，与本次修改相关的有三处：
 
 ```js
-// 1) 是否需要注入「该压缩了」的提醒
+// 1) 是否要注入提醒（补丁在这里先算「轮内 / 本轮写过文件」）
+const shouldInject=injectedTier!==null;
+
+// 2) 是否需要注入「该压缩了」的提醒
 if(gate?.requireNudge&&!gate.armed){
 
-// 2) 压缩函数入口
+// 3) 压缩函数入口（轮末豁免的 helper 插在它前面）
 function applyRanges(parsed,ctx,opts){
 ```
 

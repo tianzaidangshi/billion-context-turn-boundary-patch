@@ -84,7 +84,7 @@ This model's maximum context length is 1048576 tokens. However, you requested 56
 
 阈值建议（配合使用，不是补丁的一部分）：65% 提醒一次，75% 再提醒（必须开始写记录），85% 强制压，压完目标水位 50%。
 
-补丁本身只做前两件事的代码改动，具体改了哪两行、怎么断言，见 [`apply.py`](apply.py) 顶部注释。
+补丁的代码改动就是上面三条：①② 合成一处替换（`shouldInject` 两个布尔），③ 一处替换（`requireNudge` 闸门）加一处插入（`_turnEndExempt`）。锚点与断言见 [`apply.py`](apply.py) 顶部注释。
 
 设计思路（三本记录、三层压缩、三档阈值）见 [`docs/design.md`](docs/design.md)。
 
