@@ -1,0 +1,13 @@
+# 备份与临时产物
+runtime/
+backup/
+bc-index.js.*
+
+# Python
+__pycache__/
+*.py[cod]
+
+# 系统
+.DS_Store
+Thumbs.db
+desktop.ini
