@@ -2,7 +2,7 @@
 
 **避免 AI 还在干活时上下文被折叠。**
 
-非官方补丁。改的是 [billion-context](https://github.com/ranxianglei/billion-context) 打包产物 `dist/index.js` 里的两处判断，与作者无关，未经作者审核。
+非官方补丁。改的是 [billion-context](https://github.com/ranxianglei/billion-context) 打包产物 `dist/index.js` 里的四处判断，与作者无关，未经作者审核。
 
 ---
 
@@ -10,7 +10,7 @@
 
 **问题**：插件的压缩触发只看「涨了多少 token」。读文件是涨 token 最快的事，于是 AI 正在读文件、改代码的途中就被折叠成摘要；摘要不够用，只好再读一遍 —— 读得越多压得越狠，压得越狠越得再读。
 
-**改法**：在压缩判定里加两个条件 —— 这一轮还没结束不压；这一轮没写过文件不压。再加一个「轮末豁免」：这一轮写过东西、且本轮还没压过，允许压一次。
+**改法**：在压缩判定里加两个条件 —— 这一轮还没结束不压；这一轮没写过文件不压。再加一个「轮末豁免」：这一轮写过东西、且本轮还没压过，允许压一次。另外补两处：**新块完全覆盖旧块时让旧块退场**（止住同一段被反复压），以及**同一轮只压一次**（一次提醒的有效期会跨 20 轮，不堵住就会连压）。
 
 **安装**（三步）：
 
@@ -84,7 +84,14 @@ This model's maximum context length is 1048576 tokens. However, you requested 56
 
 阈值建议（配合使用，不是补丁的一部分）：65% 提醒一次，75% 再提醒（必须开始写记录），85% 强制压，压完目标水位 50%。
 
-补丁的代码改动就是上面三条：①② 合成一处替换（`shouldInject` 两个布尔），③ 一处替换（`requireNudge` 闸门）加一处插入（`_turnEndExempt`）。锚点与断言见 [`apply.py`](apply.py) 顶部注释。
+前三处的代码改动：①② 合成一处替换（`shouldInject` 两个布尔），③ 一处替换（`requireNudge` 闸门）加一处插入（`_turnEndExempt`）。锚点与断言见 [`apply.py`](apply.py) 顶部注释。
+
+另外还有两处，针对的是**另一个毛病：同一段消息被反复压**。实测 540 个块里 **40.1% 的消息被 ≥2 个块覆盖，最深 30 层**——插件从不使用 `supersedes_block_id`，新块是往上叠而不是替换。
+
+4. **旧块退场**：新块完全覆盖旧块时（`start_seq >= 旧.start_seq` 且 `end_seq <= 旧.end_seq`），把旧块 `active` 置 0。只动 `active`，不动 `supersedes_block_id`，退场块的 `payload_json` 原样保留（`decompress` 按 `block_id` 取，不受影响）。打上之后：重复覆盖 40.1% → 0.2%，最深 30 层 → 2 层。
+5. **单轮只压一次**：一次提醒的有效期是 20 个模型轮，轮末那次提醒会把之后 20 轮的门全打开；这一处直接堵「同一轮压第二次」。
+
+第 4 处只对**之后**产生的块生效。之前已经叠起来的那批，需要另跑一次 [`tools/cleanup_db.py`](tools/cleanup_db.py)——**它会直接改数据库，先读 [docs/cleanup.md](docs/cleanup.md) 再动手**。
 
 设计思路（三本记录、三层压缩、三档阈值）见 [`docs/design.md`](docs/design.md)。
 
@@ -107,26 +114,64 @@ Windows 上也可以双击 `apply.bat`（会自动找 `py` 或 `python`）。
    - 有多个 → 优先 `desktop`；
    - 仍有歧义 → 列出来，让你用 `--target` 手动指定（不会瞎猜一个改掉）。
 2. 备份到脚本上一级目录的 `runtime/backup/bc-index.js.<时间戳>`；
-3. 插入 `_turnEndExempt` 函数，替换那处条件；
-4. 每处替换都做 `count == 1` 断言，不满足就中止、不动文件。
+3. 按 1→2→3→4 的顺序打四处（已经打过的自动跳过）；
+4. 每一处都要求锚点在文件里**恰好出现 1 次**，不满足就中止、不动文件。
 
 可选参数：
 
 ```bash
 python apply.py --dry-run              # 只检查锚点，不写文件
+python apply.py --list                 # 看四处各自打没打
+python apply.py --patch 3              # 只打第 3 处（可重复：--patch 1 --patch 4）
 python apply.py --target <path>        # 手动指定 index.js
 python apply.py --backup-dir <dir>     # 手动指定备份目录
 ```
 
 **打完必须完全退出 DSH 进程再打开**，插件是启动时加载的，刷新窗口不够。
 
-插件升级会覆盖 `dist/index.js`，升级后重跑一次脚本即可（脚本是幂等的，打过会直接退出）。
+### 4.1 插件升级会覆盖补丁（务必知道）
+
+`node_modules` 里的 `index.js` 是插件包的一部分，**DSH 升级、重装插件、`pnpm install` 都可能把它换回原版**。表现出来就是：上下文又开始「轮内就压 / 同段反复压」。
+
+检查：
+
+```bash
+grep -c _turnBoundaryOn ~/.dsh/profiles/desktop/node_modules/billion-context/dist/index.js
+```
+
+- 返回 `2` → 补丁在（定义 + 使用各一次）；
+- 返回 `0` → 被覆盖了，重跑 `python apply.py` 即可；
+- 若 `apply.py --dry-run` 报「锚点出现 0 次」，说明插件做了大改，需要重新定位锚点，**不要绕过断言硬写**。
+
+### 4.2 排错：补丁在，但压缩还是被拒
+
+先排除两件事，再怀疑补丁：
+
+1. **本轮写过文件吗？** 放行条件是「本轮写过文件、且本轮还没压过」。只在读文件、没写文件的那一轮，被 `requireNudge` 拒是正常的。
+2. **重启到新文件了吗？** 改完 `index.js` 必须**完全退出 DSH 进程**再打开；刷新窗口不算。日志里能看到 helper 是否拿到了上下文（自己加一行 `appendFileSync` 打印 `ctx.messages.length` 与最后几条 `role/contentType`）。
+
+我这边实测过一次：升级到 0.1.218 后连续两次压缩被拒，日志显示 helper 其实拿得到上下文；重启后立刻放行，同一轮第二次则被第 4 处正确拒绝。**结论是补丁没坏，是「那一轮没写文件」加「装载时机」造成的。**
 
 ---
 
 ## 五、验证
 
-跑三十轮以上再看，三个数：
+打完先做三项**机器检查**：
+
+```bash
+# 1) 四处标记都应是 2（定义 + 使用各一次）
+for m in _turnBoundaryOn _turnEndExempt __deactCovered _compressedThisTurn; do
+  echo -n "$m: "; grep -o "$m" ~/.dsh/profiles/desktop/node_modules/billion-context/dist/index.js | wc -l
+done
+
+# 2) 语法检查（node 在 DSH 自带的运行时里也有）
+node --check ~/.dsh/profiles/desktop/node_modules/billion-context/dist/index.js
+
+# 3) 再跑一次，必须报「四处补丁都在，无需重复」
+python apply.py
+```
+
+然后跑三十轮以上，看三个数：
 
 1. **同一件事里压缩几次** —— 目标 ≤ 1，而且发生在两次发言之间，不在干活中途；
 2. **同一个文件读第二遍几次** —— 目标 0；
@@ -152,8 +197,9 @@ cp runtime/backup/bc-index.js.<时间戳> ~/.dsh/profiles/desktop/node_modules/b
 ## 七、已知限制
 
 - 只在一台机器、一个项目、二十五天、约 17.6 亿 token 的使用量上验证过，**没有对照组**，没有统计显著性。
-- 改动落在插件打包产物里，**插件升级会被覆盖**。
-- 脚本里的正则与锚点依赖 billion-context `0.1.216` 的产物。版本不符时会中止并打印实际匹配片段 —— 这是故意的，不要绕过断言强行写入。
+- 改动落在插件打包产物里，**插件升级/重装会被覆盖**，升级后要重跑 `apply.py`（见 4.1）。
+- 脚本里的锚点依赖 billion-context `0.1.216` ～ `0.1.218` 的产物。版本不符时会中止并打印实际匹配片段 —— 这是故意的，不要绕过断言强行写入。
+- 第 1 处引入了配置项 `nudge.turnBoundaryOnly`（默认 `true`）；如果想临时回到原生行为，把它设为 `false` 即可，不必卸载。
 - 如果出现「该压的时候没压、窗口爆了」，说明口子开小了；如果仍然反复读同一个文件，说明问题不在压缩时机（比如没有把读到的结论写下来）。
 - README 里所有数字都是**这台机器上的观测值**，不是承诺，更不代表「一定更快 / 一定省钱」。
 

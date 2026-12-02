@@ -69,7 +69,7 @@ CONTEXT_WINDOW_EXCEEDED
 
 ## 4. 插件原判定长什么样
 
-billion-context `0.1.216` 的打包产物里，与本次修改相关的有三处：
+billion-context `0.1.216`～`0.1.218` 的打包产物里，与本次修改相关的有四处：
 
 ```js
 // 1) 是否要注入提醒（补丁在这里先算「轮内 / 本轮写过文件」）
@@ -78,7 +78,10 @@ const shouldInject=injectedTier!==null;
 // 2) 是否需要注入「该压缩了」的提醒
 if(gate?.requireNudge&&!gate.armed){
 
-// 3) 压缩函数入口（轮末豁免的 helper 插在它前面）
+// 3) 新块写入（旧块退场的那行追加在它之后）
+blocksUpsert.run(b2.blockId,s3.sessionId,…);
+
+// 4) 压缩函数入口（轮末豁免 / 单轮只压一次的 helper 插在它前面）
 function applyRanges(parsed,ctx,opts){
 ```
 
@@ -124,5 +127,38 @@ if(gate?.requireNudge&&!gate.armed&&!_turnEndExempt(ctx)){
 - 没有对照组：不知道「什么都不改」在同一任务上会差多少；
 - 样本是单人单项目，任务类型单一；
 - 压缩比只说明「压掉了多少」，不说明「压掉的东西后来是否被重新读回来」——虽然后者才是真正的成本。
+
+---
+
+## 7. 另一个毛病：同一段被反复压
+
+第 1～5 节讲的是「压的时机」。还有一个独立的问题：**同一段消息被压进了好几个块**。
+
+数库里的 540 个块：
+
+| 指标 | 打第 4 处之前 | 打之后 |
+|---|---|---|
+| 被 ≥2 个块覆盖的消息 | **40.1%** | 0.2% |
+| 最深覆盖层数 | **30 层** | 2 层 |
+
+原因：插件从不写 `supersedes_block_id`（540 个块里 0 条非空），新块是往上**叠**而不是**替换**，所以旧块一直 `active=1`，同一段原文每被压一次就多一层。
+
+处理方式（第 4 处补丁）：新块写入后，把「完全被它覆盖」的旧块 `active` 置 0：
+
+```sql
+UPDATE blocks SET active=0
+ WHERE session_id=? AND active=1 AND block_id<>?
+   AND start_seq>=? AND end_seq<=?
+```
+
+三点安全说明：
+
+1. `active=0` 是插件自己也在用的状态（`block.active=false` 出现在 consumed / expanded / retireIfStillPresent 三条路径里），不是我们发明的标记；
+2. 退场块的 `payload_json` **原样保留**，`decompress` 按 `block_id` 取，不受影响（实测样例块 9,118 字节仍在）；
+3. 不改 `supersedes_block_id`，避免影响插件自己的去重逻辑。
+
+补丁只对**之后**产生的块生效；已经叠起来的历史需要 `tools/cleanup_db.py` 清一次，**那个脚本会改数据库，先看 [cleanup.md](cleanup.md)**。
+
+**这一节的数字同样是单机观测值**：540 块、退场 59 块、重复覆盖 20.7% → 0.2%（清账那个脚本的实测值），不是普遍保证。
 
 如果要在自己的机器上复现：打开插件的会话数据库，按 `compress` 事件记下每次的原文/摘要 token 数，再按时间戳与工具调用对齐，就能得到上面这两张表。
