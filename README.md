@@ -131,16 +131,18 @@ python apply.py --backup-dir <dir>     # 手动指定备份目录
 
 ### 4.1 插件升级会覆盖补丁（务必知道）
 
-`node_modules` 里的 `index.js` 是插件包的一部分，**DSH 升级、重装插件、`pnpm install` 都可能把它换回原版**。表现出来就是：上下文又开始「轮内就压 / 同段反复压」。
+`node_modules` 里的这些 js 是插件包的一部分（0.1.218 是单个 `dist/index.js`；**0.1.219 起拆成 `dist/index.js` + `dist/chunks/*.js`**，锚点分散在三个 chunk 里），**DSH 升级、重装插件、`pnpm install` 都可能把整个 `dist` 换回原版**。表现出来就是：上下文又开始「轮内就压 / 同段反复压」。
 
-检查：
+`apply.py` 已适配两种布局：它把 `dist/index.js` 和 `dist/chunks/*.js` 全读进来，四处锚点各在哪个文件就在哪个文件里打（0.1.219 实测通过：`bili-GMQIBOHH.js` / `bili-74GWUQYD.js` / `bili-RHD2IKIY.js`）。
+
+检查（0.1.219 起要查 chunks）：
 
 ```bash
-grep -c _turnBoundaryOn ~/.dsh/profiles/desktop/node_modules/billion-context/dist/index.js
+grep -rc _turnBoundaryOn ~/.dsh/profiles/desktop/node_modules/billion-context/dist/ | grep -v ':0'
 ```
 
-- 返回 `2` → 补丁在（定义 + 使用各一次）；
-- 返回 `0` → 被覆盖了，重跑 `python apply.py` 即可；
+- 打印出 2 行、每行 `…:2` → 补丁在（定义 + 使用各一次，分在两个文件）；
+- 什么都不打印 → 被覆盖了，重跑 `python apply.py` 即可；
 - 若 `apply.py --dry-run` 报「锚点出现 0 次」，说明插件做了大改，需要重新定位锚点，**不要绕过断言硬写**。
 
 ### 4.2 排错：补丁在，但压缩还是被拒
@@ -160,14 +162,14 @@ grep -c _turnBoundaryOn ~/.dsh/profiles/desktop/node_modules/billion-context/dis
 
 ```bash
 # 1) 四处标记都应是 2（定义 + 使用各一次）
-for m in _turnBoundaryOn _turnEndExempt __deactCovered _compressedThisTurn; do
-  echo -n "$m: "; grep -o "$m" ~/.dsh/profiles/desktop/node_modules/billion-context/dist/index.js | wc -l
-done
+#    0.1.218：全在 dist/index.js；0.1.219+：分在 dist/chunks/*.js
+grep -rc -e _turnBoundaryOn -e _turnEndExempt -e __deactCovered -e _compressedThisTurn \
+  ~/.dsh/profiles/desktop/node_modules/billion-context/dist/ 2>/dev/null | grep -v ':0'
 
-# 2) 语法检查（node 在 DSH 自带的运行时里也有）
-node --check ~/.dsh/profiles/desktop/node_modules/billion-context/dist/index.js
+# 2) 语法检查：改过的每个 chunk 都要过
+for f in ~/.dsh/profiles/desktop/node_modules/billion-context/dist/chunks/*.js; do node --check "$f" || echo "BAD $f"; done
 
-# 3) 再跑一次，必须报「四处补丁都在，无需重复」
+# 3) 再跑一次，必须报「补丁都已经在，无需重复」
 python apply.py
 ```
 
@@ -184,8 +186,9 @@ python apply.py
 ## 六、卸载 / 回滚
 
 ```bash
-# 把备份拷回去
-cp runtime/backup/bc-index.js.<时间戳> ~/.dsh/profiles/desktop/node_modules/billion-context/dist/index.js
+# 把备份整个拷回去（apply.py 的备份按原目录结构存：bc-dist-<时间戳>/index.js + chunks/*.js）
+cp -r runtime/backup/bc-dist-<时间戳>/* ~/.dsh/profiles/desktop/node_modules/billion-context/dist/
+# （更早的版本备份是单文件 runtime/backup/bc-index.js.<时间戳>，拷回 dist/index.js 即可）
 ```
 
 然后把「禁止未提示压缩」（`requireNudge`）关掉，或者完全退出 DSH 后再打开。
